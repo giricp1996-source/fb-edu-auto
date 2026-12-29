@@ -3,23 +3,27 @@ name: Education FB Auto Post
 on:
   schedule:
     - cron: "15 0 * * *"   # 06:00 NPT
+    - cron: "20 2 * * *"   # 08:05 NPT
     - cron: "20 4 * * *"   # 10:05 NPT
+    - cron: "25 6 * * *"   # 12:10 NPT
     - cron: "25 8 * * *"   # 14:10 NPT
+    - cron: "30 10 * * *"  # 16:15 NPT
     - cron: "30 12 * * *"  # 18:15 NPT
-    - cron: "*/30 * * * *" # WATCH (40 min cooldown, max 3/day)
   workflow_dispatch:
     inputs:
       slot:
-        description: "परीक्षण गर्न स्लट छान्नुहोस्"
+        description: "तुरुन्त परीक्षण गर्न स्लट छान्नुहोस्"
         required: true
         default: "06:00"
         type: choice
         options:
           - "06:00"
+          - "08:05"
           - "10:05"
+          - "12:10"
           - "14:10"
+          - "16:15"
           - "18:15"
-          - "WATCH"
 
 permissions:
   contents: write
@@ -39,33 +43,30 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run scheduled slot
+      - name: Run slot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          COOLDOWN_SECONDS: "2400"
-          MAX_REGULAR_POSTS: "4"
-          MAX_WATCH_POSTS: "3"
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             SLOT="${{ inputs.slot }}"
           else
             case "${{ github.event.schedule }}" in
               "15 0 * * *") SLOT="06:00" ;;
+              "20 2 * * *") SLOT="08:05" ;;
               "20 4 * * *") SLOT="10:05" ;;
+              "25 6 * * *") SLOT="12:10" ;;
               "25 8 * * *") SLOT="14:10" ;;
-              "30 12 * * *") SLOT="18:15" ;;
-              *) SLOT="WATCH" ;;
+              "30 10 * * *") SLOT="16:15" ;;
+              *) SLOT="18:15" ;;
             esac
           fi
           SLOT="$SLOT" python bot.py
 
-      - name: Save state and drafts
+      - name: Save database and state
         run: |
           git config user.name "fb-auto-bot"
           git config user.email "bot@github.com"
-          git add state.json drafts.json
-          git diff --cached --quiet || (git commit -m "Update state and drafts" && git push)
+          git add education_auto.db state.json
+          git diff --cached --quiet || (git commit -m "Update DB and state" && git push)
