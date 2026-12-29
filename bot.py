@@ -11,9 +11,9 @@ import requests
 from google import genai
 from google.genai import types
 
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-FB_PAGE_ID = os.environ["FB_PAGE_ID"]
-FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+FB_PAGE_ID = os.environ["FB_PAGE_ID"].strip()
+FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"].strip()
 PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
 APIFY_TOKEN = os.getenv("APIFY_TOKEN", "").strip()
 SLOT = os.getenv("SLOT", "WATCH").strip()
@@ -30,6 +30,31 @@ APIFY_ENDPOINT = (
 )
 PEXELS_SEARCH_URL = "https://pexels.com"
 GOOGLE_NEWS_RSS_BASE = "https://google.com"
+
+DEFAULT_RSS_QUERIES = [
+    (
+        "site:shikshakmasik.com OR site:edukhabar.com OR site:edusanjal.com "
+        "OR site:educationsamachar.com.np OR site:khabareducation.com "
+        "OR site:collegenp.com OR site:educationpati.com",
+        "ne",
+        "NP",
+        "NP:ne",
+    ),
+    (
+        "site:moest.gov.np OR site:tsc.gov.np OR site:moecdc.gov.np "
+        "OR site:cehrd.gov.np OR site:neb.gov.np OR site:tu.edu.np",
+        "ne",
+        "NP",
+        "NP:ne",
+    ),
+    (
+        "site:edutopia.org OR site:edweek.org OR site:hechingerreport.org "
+        "OR site:chalkbeat.org OR site:eschoolnews.com OR site:universityworldnews.com",
+        "en-US",
+        "US",
+        "US:en",
+    ),
+]
 
 PLAN_FILE = Path("content_plan.json")
 STATE_FILE = Path("state.json")
@@ -88,7 +113,10 @@ def fetch_public_profile_post(profile_url: str, posted_links: list[str]) -> dict
         )
         if not res.ok:
             return None
-        for post in res.json():
+        items = res.json()
+        if not isinstance(items, list):
+            return None
+        for post in items:
             post_url = str(post.get("url") or post.get("postId") or "").strip()
             text = str(post.get("text") or "").strip()
             if post_url and text and post_url not in posted_links:
@@ -104,8 +132,14 @@ def fetch_public_profile_post(profile_url: str, posted_links: list[str]) -> dict
 
 
 def parse_rss_url(url: str, posted_links: list[str], tier: str) -> dict | None:
+    if not url or "/rss/" not in url:
+        return None
     try:
-        res = requests.get(url, timeout=15)
+        res = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15,
+        )
         if res.status_code != 200:
             return None
         root = ET.fromstring(res.text)
@@ -125,13 +159,22 @@ def parse_rss_url(url: str, posted_links: list[str], tier: str) -> dict | None:
     return None
 
 
+def build_rss_search_url(query: str, hl: str, gl: str, ceid: str) -> str:
+    return (
+        f"{GOOGLE_NEWS_RSS_BASE}?q={quote_plus(query)}"
+        f"&hl={hl}&gl={gl}&ceid={ceid}"
+    )
+
+
 def find_verified_source(plan: dict, state: dict) -> dict | None:
     posted_links = state.get("posted_links", [])
 
-    # Tier 1: Given Facebook paths and primary RSS feeds
+    # Tier 1: Given Facebook paths and RSS feeds
     paths = plan.get("facebook_paths", [])
     if paths:
         host = plan.get("facebook_host", "facebook.com").strip("/")
+        if host == "facebook.com":
+            host = "facebook.com"
         idx = state.get("profile_index", 0) % len(paths)
         state["profile_index"] = (idx + 1) % len(paths)
         full_url = f"https://{host}/{paths[idx].lstrip('/')}"
@@ -144,6 +187,15 @@ def find_verified_source(plan: dict, state: dict) -> dict | None:
         if rss_item:
             return rss_item
 
+    for q, hl, gl, ceid in DEFAULT_RSS_QUERIES:
+        rss_item = parse_rss_url(
+            build_rss_search_url(q, hl, gl, ceid),
+            posted_links,
+            "tier1_default_rss",
+        )
+        if rss_item:
+            return rss_item
+
     # Tier 2: Rotating batch of 5 sites from domains + open Google News search
     domains = plan.get("domains", [])
     if domains:
@@ -153,19 +205,36 @@ def find_verified_source(plan: dict, state: dict) -> dict | None:
         state["domain_index"] = (start + batch_size) % len(domains)
         hosts = [urlparse(d).netloc.removeprefix("www.") or d for d in batch]
         site_query = " OR ".join(f"site:{h}" for h in hosts)
-        batch_rss = (
-            f"{GOOGLE_NEWS_RSS_BASE}?q={quote_plus(site_query)}"
-            "&hl=en-US&gl=NP&ceid=NP:en"
+        item = parse_rss_url(
+            build_rss_search_url(site_query, "en-US", "NP", "NP:en"),
+            posted_links,
+            "tier2_domain_batch",
         )
-        item = parse_rss_url(batch_rss, posted_links, "tier2_domain_batch")
         if item:
             return item
 
-    google_fallback_rss = (
-        f"{GOOGLE_NEWS_RSS_BASE}"
-        "?q=Nepal+education+OR+SEE+OR+NEB+OR+TSC+when:2d&hl=en-US&gl=NP&ceid=NP:en"
+    return parse_rss_url(
+        build_rss_search_url(
+            "Nepal education OR SEE OR NEB OR TSC when:2d",
+            "en-US",
+            "NP",
+            "NP:en",
+        ),
+        posted_links,
+        "tier2_google_search",
     )
-    return parse_rss_url(google_fallback_rss, posted_links, "tier2_google_search")
+
+
+def extract_json_object(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return json.loads(cleaned)
 
 
 def build_engaging_post(
@@ -207,7 +276,7 @@ def build_engaging_post(
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
-    return json.loads(response.text)
+    return extract_json_object(response.text)
 
 
 def can_post_now(
