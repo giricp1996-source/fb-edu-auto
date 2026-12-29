@@ -1,18 +1,10 @@
 name: Education FB Auto Post
 
 on:
-  schedule:
-    - cron: "15 0 * * *"   # 06:00 NPT
-    - cron: "20 2 * * *"   # 08:05 NPT
-    - cron: "20 4 * * *"   # 10:05 NPT
-    - cron: "25 6 * * *"   # 12:10 NPT
-    - cron: "25 8 * * *"   # 14:10 NPT
-    - cron: "30 10 * * *"  # 16:15 NPT
-    - cron: "30 12 * * *"  # 18:15 NPT
   workflow_dispatch:
     inputs:
       slot:
-        description: "तुरुन्त परीक्षण गर्न स्लट छान्नुहोस्"
+        description: "चलाउने स्लट"
         required: true
         default: "06:00"
         type: choice
@@ -33,10 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -49,20 +41,7 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            SLOT="${{ inputs.slot }}"
-          else
-            case "${{ github.event.schedule }}" in
-              "15 0 * * *") SLOT="06:00" ;;
-              "20 2 * * *") SLOT="08:05" ;;
-              "20 4 * * *") SLOT="10:05" ;;
-              "25 6 * * *") SLOT="12:10" ;;
-              "25 8 * * *") SLOT="14:10" ;;
-              "30 10 * * *") SLOT="16:15" ;;
-              *) SLOT="18:15" ;;
-            esac
-          fi
-          SLOT="$SLOT" python bot.py
+          SLOT="${{ inputs.slot }}" python bot.py
 
       - name: Save database and state
         run: |
