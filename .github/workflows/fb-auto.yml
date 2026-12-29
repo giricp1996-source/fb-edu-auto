@@ -8,6 +8,18 @@ on:
     - cron: "30 12 * * *"  # 18:15 NPT
     - cron: "*/30 * * * *" # WATCH (40 min cooldown, max 3/day)
   workflow_dispatch:
+    inputs:
+      slot:
+        description: "परीक्षण गर्न स्लट छान्नुहोस्"
+        required: true
+        default: "06:00"
+        type: choice
+        options:
+          - "06:00"
+          - "10:05"
+          - "14:10"
+          - "18:15"
+          - "WATCH"
 
 permissions:
   contents: write
@@ -38,13 +50,17 @@ jobs:
           MAX_REGULAR_POSTS: "4"
           MAX_WATCH_POSTS: "3"
         run: |
-          case "${{ github.event.schedule }}" in
-            "15 0 * * *") SLOT="06:00" ;;
-            "20 4 * * *") SLOT="10:05" ;;
-            "25 8 * * *") SLOT="14:10" ;;
-            "30 12 * * *") SLOT="18:15" ;;
-            *) SLOT="WATCH" ;;
-          esac
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SLOT="${{ inputs.slot }}"
+          else
+            case "${{ github.event.schedule }}" in
+              "15 0 * * *") SLOT="06:00" ;;
+              "20 4 * * *") SLOT="10:05" ;;
+              "25 8 * * *") SLOT="14:10" ;;
+              "30 12 * * *") SLOT="18:15" ;;
+              *) SLOT="WATCH" ;;
+            esac
+          fi
           SLOT="$SLOT" python bot.py
 
       - name: Save state and drafts
