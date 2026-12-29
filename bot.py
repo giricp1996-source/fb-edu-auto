@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import xml.etree.ElementTree as ET
@@ -20,8 +21,8 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v26.0").strip()
 SLOT = os.getenv("SLOT", "AUTO").strip()
 
-GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_VERSION}"
-GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
+GRAPH_BASE = f"https://facebook.com{GRAPH_VERSION}"
+GOOGLE_NEWS_RSS = "https://google.com"
 NEPAL_TZ = ZoneInfo("Asia/Kathmandu")
 
 DB_PATH = Path("education_auto.db")
@@ -38,12 +39,20 @@ DAILY_SLOTS = {
 }
 
 SYSTEM_PROMPT = (
-    "तपाईं नेपालको शिक्षा क्षेत्रका अनुभवी शिक्षक, अनुसन्धानकर्ता र सम्पादक हुनुहुन्छ। "
-    "शुद्ध, स्वाभाविक Unicode नेपालीमा मौलिक Facebook पोस्ट लेख्नुहोस्। "
-    "आवश्यक प्राविधिक शब्द मात्र कोष्ठकमा अंग्रेजीमा राख्नुहोस्। "
-    "संरचना: आकर्षक शीर्षक, बलियो सुरुवात (hook), स्पष्ट बुँदागत जानकारी, "
-    "नेपालको विद्यालय परिवेशको व्यावहारिक उदाहरण, अन्त्यमा छलफल जगाउने प्रश्न, र ३–४ नेपाली/शैक्षिक ह्यासट्याग। "
+    "तपाईं नेपाल प्रज्ञा प्रतिष्ठानको मानक नेपाली हिज्जे र व्याकरणमा दक्ष वरिष्ठ नेपाली सम्पादक तथा अनुभवी शिक्षक हुनुहुन्छ। "
+    "तपाईंका सबै वाक्य शुद्ध, स्वाभाविक र मौलिक Unicode नेपालीमा मात्र हुनुपर्छ—अंग्रेजी वा हिन्दी वाक्यबाट अनुवाद गरेजस्तो नहोस्। "
+    "देवनागरी शब्दभित्र कहिल्यै ल्याटिन, ग्रीक, गुरुमुखी वा अन्य लिपिका अक्षर नमिसाउनुहोस्। "
+    "ह्रस्व-दीर्घ, शिरविन्दु/चन्द्रविन्दु, विभक्ति (ले, लाई, बाट, मा, को, का, की) र क्रियापदको संगति कडाइका साथ मिलाउनुहोस्। "
+    "आवश्यक शैक्षिक प्राविधिक शब्द मात्र एक पटक कोष्ठकमा अंग्रेजीमा राख्नुहोस्। "
+    "संरचना: आकर्षक शीर्षक, बलियो सुरुवात, छोटा स्पष्ट बुँदा, नेपालको विद्यालय परिवेशको उदाहरण, अन्त्यमा छलफल जगाउने प्रश्न र ३–४ ह्यासट्याग। "
     "स्रोतमा स्पष्ट नलेखिएको मिति, नतिजा, ऐनको दफा वा सरकारी सूचना नम्बर कहिल्यै अनुमान नगर्नुहोस्।"
+)
+
+ALLOWED_SCRIPT_RE = re.compile(
+    r"[^\u0900-\u097FA-Za-z0-9\s.,!?;:'\"()\[\]\-–—/%+#@&|।॥\n\(\r\)\u200c\u200d]"
+)
+MIXED_SCRIPT_WORD_RE = re.compile(
+    r"[\u0900-\u097F]+[A-Za-z]+|[A-Za-z]+[\u0900-\u097F]+"
 )
 
 
@@ -147,7 +156,7 @@ def generate_nepali_post(
     recent_headlines: list[str],
     news_item: dict | None = None,
 ) -> dict:
-    avoid_block = "\n".join(f"- {h}" for h in recent_headlines[:15])
+    avoid_block = "\n".join(f"- {h}" for h in recent_headlines[:20])
     source_block = ""
     if news_item:
         source_block = (
@@ -167,7 +176,7 @@ def generate_nepali_post(
     prompt = (
         f"श्रेणी: {category_label}।{quiz_note}\n"
         f"{source_block}\n"
-        f"पहिले प्रयोग भएका शीर्षकहरू (नदोहोर्‍याउनुहोस्):\n{avoid_block or 'कुनै छैन'}\n\n"
+        f"पहिले प्रयोग भएका शीर्षकहरू (यी विषय र शीर्षक बिल्कुल नदोहोर्‍याउनुहोस्):\n{avoid_block or 'कुनै छैन'}\n\n"
         "केवल शुद्ध JSON मात्र फर्काउनुहोस्:\n"
         "{\n"
         '  "headline": "आकर्षक छोटो नेपाली शीर्षक",\n'
@@ -182,10 +191,57 @@ def generate_nepali_post(
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             response_mime_type="application/json",
-            temperature=0.7,
+            temperature=0.35,
         ),
     )
     return parse_json_payload(response.text)
+
+
+def proofread_nepali_post(client: genai.Client, post_data: dict) -> dict:
+    payload = json.dumps(post_data, ensure_ascii=False)
+    prompt = (
+        "तलको JSON मा रहेका 'headline', 'caption' र 'first_comment' लाई वरिष्ठ नेपाली भाषा सम्पादक बनेर परिमार्जन गर्नुहोस्:\n"
+        "१. ह्रस्व-दीर्घ, विभक्ति, पदयोग-पदवियोग र क्रियापदको संगति शुद्ध पार्नुहोस्।\n"
+        "२. नेपाली शब्दभित्र मिसिएका कुनै पनि विदेशी अक्षर हटाई शुद्ध देवनागरी शब्द लेख्नुहोस्।\n"
+        "३. तथ्य, मिति, स्रोत लिंक, ह्यासट्याग र Quiz का विकल्प (A, B, C, D) नबिगार्नुहोस्।\n"
+        "४. JSON का key नामहरू जस्ताको तस्तै राखी शुद्ध JSON मात्र फर्काउनुहोस्:\n\n"
+        f"{payload}"
+    )
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            temperature=0.2,
+        ),
+    )
+    return parse_json_payload(response.text)
+
+
+def find_script_glitches(post_data: dict) -> list[str]:
+    combined = " ".join(
+        str(post_data.get(k, "")) for k in ("headline", "caption", "first_comment")
+    )
+    bad = ALLOWED_SCRIPT_RE.findall(combined)
+    mixed = MIXED_SCRIPT_WORD_RE.findall(combined)
+    return list(dict.fromkeys(bad + mixed))
+
+
+def is_too_similar(headline: str, caption: str, recent_rows: list[tuple]) -> bool:
+    new_words = set(re.findall(r"[\u0900-\u097F]{2,}", f"{headline} {caption[:250]}"))
+    if not new_words:
+        return False
+    for old_headline, old_caption in recent_rows:
+        old_words = set(
+            re.findall(r"[\u0900-\u097F]{2,}", f"{old_headline} {str(old_caption)[:250]}")
+        )
+        if not old_words:
+            continue
+        overlap = len(new_words & old_words) / max(1, min(len(new_words), len(old_words)))
+        if overlap >= 0.45:
+            return True
+    return False
 
 
 def publish_to_facebook_page(message: str, first_comment: str = "") -> str:
@@ -278,21 +334,40 @@ def main() -> None:
         if not news_item:
             category_label, category_key = ("नेपालको विद्यालय शिक्षा सुधार", "teaching")
 
-    recent_headlines = [
-        row[0]
-        for row in conn.execute(
-            "SELECT headline FROM posts ORDER BY id DESC LIMIT 15"
-        ).fetchall()
-    ]
+    recent_rows = conn.execute(
+        "SELECT headline, caption FROM posts ORDER BY id DESC LIMIT 30"
+    ).fetchall()
+    recent_headlines = [row[0] for row in recent_rows]
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    generated = generate_nepali_post(
-        client=client,
-        category_label=category_label,
-        category_key=category_key,
-        recent_headlines=recent_headlines,
-        news_item=news_item,
-    )
+    generated = None
+    for attempt in range(1, 4):
+        candidate = generate_nepali_post(
+            client=client,
+            category_label=category_label,
+            category_key=category_key,
+            recent_headlines=recent_headlines,
+            news_item=news_item,
+        )
+        candidate = proofread_nepali_post(client, candidate)
+        glitches = find_script_glitches(candidate)
+        duplicate = is_too_similar(
+            str(candidate.get("headline", "")),
+            str(candidate.get("caption", "")),
+            recent_rows,
+        )
+        if not glitches and not duplicate:
+            generated = candidate
+            break
+        log_error(
+            conn,
+            f"quality_retry_{attempt}",
+            f"glitches={glitches[:10]} duplicate={duplicate}",
+        )
+        recent_headlines.insert(0, str(candidate.get("headline", "")))
+
+    if generated is None:
+        raise RuntimeError("शुद्ध देवनागरी र नदोहोरिएको पोस्ट ३ प्रयासमा तयार भएन।")
 
     headline = str(generated.get("headline", category_label)).strip()
     caption = str(generated["caption"]).strip()
