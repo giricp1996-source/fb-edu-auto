@@ -1,487 +1,340 @@
+import hashlib
 import json
 import os
+import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import requests
 from google import genai
 from google.genai import types
 
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
-FB_PAGE_ID = os.environ["FB_PAGE_ID"].strip()
-FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"].strip()
-PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
-APIFY_TOKEN = os.getenv("APIFY_TOKEN", "").strip()
-SLOT = os.getenv("SLOT", "WATCH").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "").strip()
+FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v26.0").strip()
+SLOT = os.getenv("SLOT", "AUTO").strip()
 
-COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "2400"))  # 40 minutes
-MAX_REGULAR_POSTS = int(os.getenv("MAX_REGULAR_POSTS", "4"))
-MAX_WATCH_POSTS = int(os.getenv("MAX_WATCH_POSTS", "3"))
-
-GRAPH_BASE = "https://facebook.com"
-APIFY_ENDPOINT = (
-    "https://apify.com"
-    "socialscrapers~facebook-profile-posts-scraper/"
-    "run-sync-get-dataset-items"
-)
-PEXELS_SEARCH_URL = "https://pexels.com"
-GOOGLE_NEWS_RSS_BASE = "https://google.com"
-
-DEFAULT_RSS_QUERIES = [
-    (
-        "site:shikshakmasik.com OR site:edukhabar.com OR site:edusanjal.com "
-        "OR site:educationsamachar.com.np OR site:khabareducation.com "
-        "OR site:collegenp.com OR site:educationpati.com",
-        "ne",
-        "NP",
-        "NP:ne",
-    ),
-    (
-        "site:moest.gov.np OR site:tsc.gov.np OR site:moecdc.gov.np "
-        "OR site:cehrd.gov.np OR site:neb.gov.np OR site:tu.edu.np",
-        "ne",
-        "NP",
-        "NP:ne",
-    ),
-    (
-        "site:edutopia.org OR site:edweek.org OR site:hechingerreport.org "
-        "OR site:chalkbeat.org OR site:eschoolnews.com OR site:universityworldnews.com",
-        "en-US",
-        "US",
-        "US:en",
-    ),
-]
-
-PLAN_FILE = Path("content_plan.json")
-STATE_FILE = Path("state.json")
-DRAFTS_FILE = Path("drafts.json")
+GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_VERSION}"
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
 NEPAL_TZ = ZoneInfo("Asia/Kathmandu")
 
-MASTER_PROMPT = """तपाईं नेपालको शिक्षा क्षेत्रका विशेषज्ञ, अनुभवी शिक्षक, शैक्षिक अनुसन्धानकर्ता, शिक्षा पत्रकार, Social Media Content Strategist र Professional Graphic Designer हुनुहुन्छ।
+DB_PATH = Path("education_auto.db")
+STATE_FILE = Path("state.json")
 
-हरेक पोस्टको अनिवार्य Caption Formula:
-1. HOOK: पहिलो १–२ वाक्यमै ध्यान खिच्ने जिज्ञासामूलक शीर्षक र सुरुवात।
-2. PROBLEM: नेपालको विद्यालय, शिक्षक, विद्यार्थी वा अभिभावकले भोगिरहेको वास्तविक समस्या।
-3. VALUE: प्रमाणित, व्यावहारिक र तुरुन्त लागू गर्न सकिने छोटा बुँदाहरू (Bullet Points)।
-4. EXAMPLE: नेपालको स्थानीय कक्षाकोठा वा दैनिक जीवनसँग जोडिएको १ ठोस उदाहरण।
-5. QUESTION: जबर्जस्ती Like/Share नमागी वास्तविक छलफल सुरु गर्ने १ प्रश्न र सान्दर्भिक Hashtags (#EducationNepal #TeachingMethods #TeacherDevelopment #QualityEducation)।
+DAILY_SLOTS = {
+    "06:00": ("शिक्षा प्रेरणा र उद्धरण", "motivational"),
+    "08:05": ("नेपालको शिक्षा समाचार", "news"),
+    "10:05": ("आधुनिक शिक्षण विधि", "teaching"),
+    "12:10": ("विद्यार्थी सिकाइ र परीक्षा तयारी", "student"),
+    "14:10": ("विज्ञान, प्रविधि र शिक्षामा AI", "stem_ai"),
+    "16:15": ("शिक्षक पेसागत विकास र अनुसन्धान", "teacher"),
+    "18:15": ("अभिभावक, समाज र शैक्षिक Quiz", "parent_quiz"),
+}
 
-कडा Content र Fact Rules:
-- एउटा पोस्टमा एउटा मात्र स्पष्ट मुख्य विषय राख।
-- स्रोतमा स्पष्ट नलेखिएको मिति, ऐनको दफा, प्रतिशत वा सूचना नम्बर कहिल्यै अनुमान नगर्नु।
-- भाषा सरल, शुद्ध र स्वाभाविक नेपाली होस्; आवश्यक ठाउँमा अंग्रेजी प्राविधिक शब्द कोष्ठकमा राख।
-- अरूको सामग्री नक्कल नगर्नु; समाचारमा स्रोतको क्रेडिट स्पष्ट लेख।
-- डिजाइन सुझाव (design_note) सफा, मोबाइल-मैत्री, स्पष्ट visual hierarchy भएको, पेजको नाम/लोगो राख्ने ठाउँसहित र कालो रङबिनाको उज्यालो शैक्षिक रङमा देऊ।"""
-
-client = genai.Client(api_key=GEMINI_API_KEY)
-
-
-def load_json(path: Path, default):
-    if not path.exists():
-        return default
-    raw = path.read_text(encoding="utf-8").strip()
-    if not raw:
-        return default
-    return json.loads(raw)
+SYSTEM_PROMPT = (
+    "तपाईं नेपालको शिक्षा क्षेत्रका अनुभवी शिक्षक, अनुसन्धानकर्ता र सम्पादक हुनुहुन्छ। "
+    "शुद्ध, स्वाभाविक Unicode नेपालीमा मौलिक Facebook पोस्ट लेख्नुहोस्। "
+    "आवश्यक प्राविधिक शब्द मात्र कोष्ठकमा अंग्रेजीमा राख्नुहोस्। "
+    "संरचना: आकर्षक शीर्षक, बलियो सुरुवात (hook), स्पष्ट बुँदागत जानकारी, "
+    "नेपालको विद्यालय परिवेशको व्यावहारिक उदाहरण, अन्त्यमा छलफल जगाउने प्रश्न, र ३–४ नेपाली/शैक्षिक ह्यासट्याग। "
+    "स्रोतमा स्पष्ट नलेखिएको मिति, नतिजा, ऐनको दफा वा सरकारी सूचना नम्बर कहिल्यै अनुमान नगर्नुहोस्।"
+)
 
 
-def save_json(path: Path, data) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def resolve_share_url(url: str) -> str:
-    try:
-        res = requests.head(url, allow_redirects=True, timeout=15)
-        return res.url or url
-    except Exception:
-        return url
-
-
-def fetch_public_profile_post(profile_url: str, posted_links: list[str]) -> dict | None:
-    if not APIFY_TOKEN:
-        return None
-    try:
-        res = requests.post(
-            APIFY_ENDPOINT,
-            params={"token": APIFY_TOKEN},
-            json={"startUrls": [{"url": profile_url}], "resultsLimit": 3},
-            timeout=60,
+def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            schedule_date TEXT NOT NULL,
+            slot_time TEXT NOT NULL,
+            category TEXT NOT NULL,
+            headline TEXT NOT NULL,
+            caption TEXT NOT NULL,
+            source_url TEXT DEFAULT '',
+            dedup_hash TEXT NOT NULL UNIQUE,
+            fb_post_id TEXT DEFAULT '',
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT DEFAULT '',
+            created_at INTEGER NOT NULL,
+            published_at INTEGER,
+            UNIQUE(schedule_date, slot_time)
         )
-        if not res.ok:
-            return None
-        items = res.json()
-        if not isinstance(items, list):
-            return None
-        for post in items:
-            post_url = str(post.get("url") or post.get("postId") or "").strip()
-            text = str(post.get("text") or "").strip()
-            if post_url and text and post_url not in posted_links:
-                return {
-                    "tier": "tier1_given_facebook",
-                    "title": text[:90],
-                    "link": post_url,
-                    "desc": text[:1400],
-                }
-    except Exception:
-        return None
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS error_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            stage TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def log_error(conn: sqlite3.Connection, stage: str, message: str) -> None:
+    conn.execute(
+        "INSERT INTO error_logs (stage, message, created_at) VALUES (?, ?, ?)",
+        (stage, message[:1500], int(time.time())),
+    )
+    conn.commit()
+
+
+def normalize_hash(text: str) -> str:
+    cleaned = " ".join(text.lower().split())
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+
+
+def fetch_verified_news(conn: sqlite3.Connection) -> dict | None:
+    queries = [
+        ("site:moest.gov.np OR site:neb.gov.np OR site:tsc.gov.np OR site:moecdc.gov.np", "ne", "NP", "NP:ne"),
+        ("site:shikshakmasik.com OR site:edukhabar.com OR site:edusanjal.com", "ne", "NP", "NP:ne"),
+        ("Nepal education OR SEE OR NEB OR TSC when:3d", "en-US", "NP", "NP:en"),
+    ]
+    used_urls = {
+        row[0]
+        for row in conn.execute("SELECT source_url FROM posts WHERE source_url != ''").fetchall()
+    }
+    for query, hl, gl, ceid in queries:
+        url = f"{GOOGLE_NEWS_RSS}?q={quote_plus(query)}&hl={hl}&gl={gl}&ceid={ceid}"
+        try:
+            res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            if res.status_code != 200:
+                continue
+            root = ET.fromstring(res.text)
+            for item in root.findall(".//item"):
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub_date = (item.findtext("pubDate") or "").strip()
+                if title and link and link not in used_urls:
+                    return {"title": title, "link": link, "pub_date": pub_date}
+        except Exception as exc:
+            log_error(conn, "rss_fetch", str(exc))
     return None
 
 
-def parse_rss_url(url: str, posted_links: list[str], tier: str) -> dict | None:
-    if not url or "/rss/" not in url:
-        return None
-    try:
-        res = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=15,
-        )
-        if res.status_code != 200:
-            return None
-        root = ET.fromstring(res.text)
-        for item in root.findall(".//item"):
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            desc = (item.findtext("description") or "").strip()
-            if title and link and link not in posted_links:
-                return {
-                    "tier": tier,
-                    "title": title,
-                    "link": link,
-                    "desc": desc[:1200],
-                }
-    except Exception:
-        return None
-    return None
-
-
-def build_rss_search_url(query: str, hl: str, gl: str, ceid: str) -> str:
-    return (
-        f"{GOOGLE_NEWS_RSS_BASE}?q={quote_plus(query)}"
-        f"&hl={hl}&gl={gl}&ceid={ceid}"
-    )
-
-
-def find_verified_source(plan: dict, state: dict) -> dict | None:
-    posted_links = state.get("posted_links", [])
-
-    # Tier 1: Given Facebook paths and RSS feeds
-    paths = plan.get("facebook_paths", [])
-    if paths:
-        host = plan.get("facebook_host", "facebook.com").strip("/")
-        if host == "facebook.com":
-            host = "facebook.com"
-        idx = state.get("profile_index", 0) % len(paths)
-        state["profile_index"] = (idx + 1) % len(paths)
-        full_url = f"https://{host}/{paths[idx].lstrip('/')}"
-        fb_item = fetch_public_profile_post(resolve_share_url(full_url), posted_links)
-        if fb_item:
-            return fb_item
-
-    for rss_url in plan.get("rss_feeds", []):
-        rss_item = parse_rss_url(rss_url, posted_links, "tier1_given_rss")
-        if rss_item:
-            return rss_item
-
-    for q, hl, gl, ceid in DEFAULT_RSS_QUERIES:
-        rss_item = parse_rss_url(
-            build_rss_search_url(q, hl, gl, ceid),
-            posted_links,
-            "tier1_default_rss",
-        )
-        if rss_item:
-            return rss_item
-
-    # Tier 2: Rotating batch of 5 sites from domains + open Google News search
-    domains = plan.get("domains", [])
-    if domains:
-        batch_size = min(5, len(domains))
-        start = state.get("domain_index", 0) % len(domains)
-        batch = [domains[(start + i) % len(domains)] for i in range(batch_size)]
-        state["domain_index"] = (start + batch_size) % len(domains)
-        hosts = [urlparse(d).netloc.removeprefix("www.") or d for d in batch]
-        site_query = " OR ".join(f"site:{h}" for h in hosts)
-        item = parse_rss_url(
-            build_rss_search_url(site_query, "en-US", "NP", "NP:en"),
-            posted_links,
-            "tier2_domain_batch",
-        )
-        if item:
-            return item
-
-    return parse_rss_url(
-        build_rss_search_url(
-            "Nepal education OR SEE OR NEB OR TSC when:2d",
-            "en-US",
-            "NP",
-            "NP:en",
-        ),
-        posted_links,
-        "tier2_google_search",
-    )
-
-
-def extract_json_object(raw_text: str) -> dict:
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
+def parse_json_payload(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
         if lines and lines[0].startswith("```"):
             lines = lines[1:]
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
-    return json.loads(cleaned)
+        text = "\n".join(lines).strip()
+    data = json.loads(text)
+    if not isinstance(data, dict) or not str(data.get("caption", "")).strip():
+        raise ValueError("Gemini JSON output missing required caption field")
+    return data
 
 
-def build_engaging_post(
-    instruction: str,
-    post_format: str = "Knowledge Post",
-    source: dict | None = None,
+def generate_nepali_post(
+    client: genai.Client,
+    category_label: str,
+    category_key: str,
+    recent_headlines: list[str],
+    news_item: dict | None = None,
 ) -> dict:
+    avoid_block = "\n".join(f"- {h}" for h in recent_headlines[:15])
     source_block = ""
-    if source:
+    if news_item:
         source_block = (
-            f"\nप्रमाणित स्रोत ({source['tier']} | लिंक: {source['link']}):\n"
-            f"शीर्षक: {source['title']}\n"
-            f"विवरण: {source['desc']}\n"
-            "माथिको स्रोतका प्रमाणित तथ्य मात्र प्रयोग गरी मौलिक नेपाली पोस्ट लेख र अन्त्यमा स्रोत क्रेडिट उल्लेख गर।"
+            f"\nप्रमाणित समाचार स्रोत:\n"
+            f"शीर्षक: {news_item['title']}\n"
+            f"प्रकाशन मिति: {news_item['pub_date']}\n"
+            f"लिंक: {news_item['link']}\n"
+            "यही स्रोतका प्रमाणित तथ्य मात्र प्रयोग गरी मौलिक नेपाली सार लेख्नुहोस् र अन्त्यमा स्रोत उल्लेख गर्नुहोस्।"
         )
 
-    prompt = f"""{MASTER_PROMPT}
+    quiz_note = (
+        " आज बहुवैकल्पिक Quiz (A, B, C, D विकल्पसहित) बनाउनुहोस् र सही उत्तर तथा १ वाक्यको व्याख्या 'first_comment' मा राख्नुहोस्।"
+        if category_key == "parent_quiz"
+        else ""
+    )
 
-छानिएको Format: {post_format}
-कार्य निर्देशन: {instruction}
-{source_block}
-
-यदि Format 'Carousel' हो भने 'extra_draft' मा Slide 1 देखि Slide 7 सम्मको छोटो नेपाली पाठ राख।
-यदि Format 'Reels' हो भने 'extra_draft' मा ३०–४५ सेकेन्डको Reels स्क्रिप्ट (पहिलो २–३ सेकेन्डको Hook सहित) राख।
-यदि Format 'Quiz' हो भने 'quiz_answer' मा सही उत्तर र १ वाक्यको व्याख्या राख।
-
-केवल JSON मात्र फर्काऊ:
-{{
-  "caption": "HOOK, PROBLEM, VALUE, EXAMPLE, QUESTION र Hashtags सहितको पूरा Facebook पोस्ट",
-  "needs_image": true,
-  "image_keyword": "bright clean classroom students teacher learning",
-  "design_note": "मोबाइल-मैत्री सफा शैक्षिक ग्राफिक लेआउट र लोगो प्लेसमेन्ट नोट",
-  "quiz_answer": "",
-  "extra_draft": ""
-}}"""
+    prompt = (
+        f"श्रेणी: {category_label}।{quiz_note}\n"
+        f"{source_block}\n"
+        f"पहिले प्रयोग भएका शीर्षकहरू (नदोहोर्‍याउनुहोस्):\n{avoid_block or 'कुनै छैन'}\n\n"
+        "केवल शुद्ध JSON मात्र फर्काउनुहोस्:\n"
+        "{\n"
+        '  "headline": "आकर्षक छोटो नेपाली शीर्षक",\n'
+        '  "caption": "१०० देखि १६० शब्दको पूरा नेपाली Facebook पोस्ट र अन्त्यमा ३–४ ह्यासट्याग",\n'
+        '  "first_comment": ""\n'
+        "}"
+    )
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash-lite",
+        model=GEMINI_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            temperature=0.7,
+        ),
     )
-    return extract_json_object(response.text)
+    return parse_json_payload(response.text)
 
 
-def can_post_now(
-    state: dict, now_ts: float, today_nepal: str, is_watch: bool
-) -> tuple[bool, str]:
-    if state.get("daily_date") != today_nepal:
-        state["daily_date"] = today_nepal
-        state["regular_count"] = 0
-        state["watch_count"] = 0
+def publish_to_facebook_page(message: str, first_comment: str = "") -> str:
+    if not FB_PAGE_ID or not FB_PAGE_TOKEN:
+        raise RuntimeError("FB_PAGE_ID or FB_PAGE_TOKEN is missing")
 
-    if is_watch:
-        if state.get("watch_count", 0) >= MAX_WATCH_POSTS:
-            return False, f"आजका ताजा समाचार पोस्टको सीमा ({MAX_WATCH_POSTS}) पूरा भइसक्यो।"
-        last_ts = float(state.get("last_posted_at", 0))
-        elapsed = now_ts - last_ts
-        if last_ts > 0 and elapsed < COOLDOWN_SECONDS:
-            wait_min = int((COOLDOWN_SECONDS - elapsed) // 60) + 1
-            return False, f"पछिल्लो पोस्टको ४० मिनेट पूरा भएको छैन ({wait_min} मिनेट बाँकी)।"
-    else:
-        if state.get("regular_count", 0) >= MAX_REGULAR_POSTS:
-            return False, f"आजका नियमित पोस्टको सीमा ({MAX_REGULAR_POSTS}) पूरा भइसक्यो।"
-
-    return True, ""
-
-
-def find_image(keyword: str) -> str | None:
-    if not PEXELS_API_KEY:
-        return None
-    try:
-        res = requests.get(
-            PEXELS_SEARCH_URL,
-            params={"query": keyword, "per_page": 1, "orientation": "landscape"},
-            headers={"Authorization": PEXELS_API_KEY},
-            timeout=20,
+    endpoint = f"{GRAPH_BASE}/{FB_PAGE_ID}/feed"
+    last_err = ""
+    for attempt in range(1, 4):
+        res = requests.post(
+            endpoint,
+            data={"message": message, "access_token": FB_PAGE_TOKEN},
+            timeout=30,
         )
-        if res.status_code != 200:
-            return None
-        photos = res.json().get("photos", [])
-        return photos[0]["src"]["large"] if photos else None
-    except Exception:
-        return None
+        data = res.json()
+        if res.ok and "id" in data:
+            post_id = str(data["id"])
+            if first_comment.strip():
+                requests.post(
+                    f"{GRAPH_BASE}/{post_id}/comments",
+                    data={"message": first_comment.strip(), "access_token": FB_PAGE_TOKEN},
+                    timeout=20,
+                )
+            return post_id
+        err = data.get("error", data)
+        last_err = json.dumps(err, ensure_ascii=False)
+        code = err.get("code") if isinstance(err, dict) else None
+        if code in (190, 200, 104):
+            break
+        time.sleep(attempt * 2)
+    raise RuntimeError(f"Facebook API publish failed: {last_err}")
 
 
-def publish_post(caption: str, image_url: str | None) -> str:
-    if image_url:
-        url = f"{GRAPH_BASE}/{FB_PAGE_ID}/photos"
-        payload = {"url": image_url, "caption": caption, "access_token": FB_PAGE_TOKEN}
-    else:
-        url = f"{GRAPH_BASE}/{FB_PAGE_ID}/feed"
-        payload = {"message": caption, "access_token": FB_PAGE_TOKEN}
-
-    res = requests.post(url, json=payload, timeout=30)
-    data = res.json()
-    if not res.ok or "error" in data:
-        raise RuntimeError(json.dumps(data.get("error", data), ensure_ascii=False))
-    return data.get("post_id") or data["id"]
-
-
-def post_comment(post_id: str, message: str) -> None:
-    if not message.strip():
-        return
-    requests.post(
-        f"{GRAPH_BASE}/{post_id}/comments",
-        json={"message": message.strip(), "access_token": FB_PAGE_TOKEN},
-        timeout=20,
+def resolve_slot(now_dt: datetime) -> str:
+    if SLOT in DAILY_SLOTS:
+        return SLOT
+    hhmm = now_dt.strftime("%H:%M")
+    if hhmm in DAILY_SLOTS:
+        return hhmm
+    return min(
+        DAILY_SLOTS.keys(),
+        key=lambda s: abs(
+            (int(s[:2]) * 60 + int(s[3:])) - (now_dt.hour * 60 + now_dt.minute)
+        ),
     )
 
 
-def save_draft_if_present(post_data: dict, today_str: str) -> None:
-    extra = str(post_data.get("extra_draft") or "").strip()
-    if not extra:
-        return
-    drafts = load_json(DRAFTS_FILE, [])
-    drafts.append(
-        {
-            "slot": SLOT,
-            "date": today_str,
-            "draft": extra,
-            "design": post_data.get("design_note", ""),
-        }
+def sync_state_summary(conn: sqlite3.Connection, today_str: str) -> None:
+    published_today = conn.execute(
+        "SELECT COUNT(*) FROM posts WHERE schedule_date = ? AND status = 'published'",
+        (today_str,),
+    ).fetchone()[0]
+    STATE_FILE.write_text(
+        json.dumps(
+            {
+                "daily_date": today_str,
+                "published_today": published_today,
+                "daily_target": 7,
+                "updated_at": int(time.time()),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
-    save_json(DRAFTS_FILE, drafts[-30:])
 
 
 def main() -> None:
-    plan = load_json(PLAN_FILE, {})
-    state = load_json(
-        STATE_FILE,
-        {
-            "category_index": 0,
-            "profile_index": 0,
-            "domain_index": 0,
-            "posted_links": [],
-            "last_posted_at": 0,
-            "daily_date": "",
-            "regular_count": 0,
-            "watch_count": 0,
-        },
-    )
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is missing")
 
-    is_watch = SLOT == "WATCH"
+    conn = init_db()
     now_dt = datetime.now(NEPAL_TZ)
     today_str = now_dt.strftime("%Y-%m-%d")
+    slot_time = resolve_slot(now_dt)
 
-    allowed, reason = can_post_now(state, now_dt.timestamp(), today_str, is_watch)
-    if not allowed:
-        print(reason)
-        save_json(STATE_FILE, state)
+    existing = conn.execute(
+        "SELECT status, fb_post_id FROM posts WHERE schedule_date = ? AND slot_time = ?",
+        (today_str, slot_time),
+    ).fetchone()
+    if existing and existing[0] == "published":
+        print(f"Slot {slot_time} ({today_str}) पहिले नै प्रकाशित भइसकेको छ: {existing[1]}")
+        sync_state_summary(conn, today_str)
         return
 
-    weekday = now_dt.strftime("%A")
-    source = find_verified_source(plan, state)
+    category_label, category_key = DAILY_SLOTS[slot_time]
+    news_item = None
+    if category_key == "news":
+        news_item = fetch_verified_news(conn)
+        if not news_item:
+            category_label, category_key = ("नेपालको विद्यालय शिक्षा सुधार", "teaching")
 
-    if is_watch:
-        if not source:
-            print("प्रमाणित नयाँ शिक्षा समाचार नभेटिएकाले पोस्ट गरिएन।")
-            save_json(STATE_FILE, state)
-            return
-        post_data = build_engaging_post(
-            "Education Update Nepal सिरिजका लागि ९०–१२० शब्दको ताजा र तथ्यपरक समाचार सार लेख।",
-            post_format="Education News Update",
-            source=source,
-        )
-    elif SLOT == "06:00":
-        post_data = build_engaging_post(
-            "शिक्षक र विद्यार्थीका लागि ५०–७० शब्दको प्रेरणादायी भनाइ वा सर्वमान्य शैक्षिक तथ्य लेख।",
-            post_format="Knowledge Post",
-            source=source,
-        )
-    elif SLOT == "10:05":
-        weekly = plan.get("weekly_theme", {})
-        theme = weekly.get(weekday, "आधुनिक शिक्षण विधि र विद्यार्थी सिकाइ")
-        length = (
-            "२२०–२८० शब्दको विश्लेषणात्मक लेख"
-            if weekday == "Friday"
-            else "११०–१५० शब्दको व्यावहारिक पोस्ट"
-        )
-        post_data = build_engaging_post(
-            f"आजको विषय '{theme}' मा आधारित {length} लेख।",
-            post_format="Problem vs Solution",
-            source=source,
-        )
-    elif SLOT == "14:10":
-        post_data = build_engaging_post(
-            "Education Update Nepal सिरिजका लागि ९०–१२० शब्दको उपयोगी शिक्षा अपडेट लेख।",
-            post_format="Education News Update",
-            source=source,
-        )
-    else:
-        categories = plan.get("categories") or ["आधुनिक शिक्षण विधि"]
-        cat_index = state.get("category_index", 0) % len(categories)
-        category = categories[cat_index]
-        state["category_index"] = (cat_index + 1) % len(categories)
+    recent_headlines = [
+        row[0]
+        for row in conn.execute(
+            "SELECT headline FROM posts ORDER BY id DESC LIMIT 15"
+        ).fetchall()
+    ]
 
-        if weekday == "Saturday":
-            post_data = build_engaging_post(
-                "नेपालको शिक्षा, विज्ञान वा शिक्षण विधिसँग सम्बन्धित १ प्रमाणित बहुवैकल्पिक Quiz (A, B, C, D विकल्पसहित) बनाऊ र सही उत्तर + १ वाक्यको व्याख्या 'quiz_answer' मा राख।",
-                post_format="Quiz",
-                source=source,
-            )
-        elif weekday == "Wednesday":
-            post_data = build_engaging_post(
-                f"श्रेणी '{category}' अन्तर्गत ७-स्लाइड Educational Carousel सहित ९०–१३० शब्दको पोस्ट लेख।",
-                post_format="Carousel",
-                source=source,
-            )
-        elif weekday == "Friday":
-            post_data = build_engaging_post(
-                f"श्रेणी '{category}' अन्तर्गत ३०–४५ सेकेन्डको Educational Reels स्क्रिप्ट सहित ९०–१३० शब्दको पोस्ट लेख।",
-                post_format="Reels",
-                source=source,
-            )
-        else:
-            post_data = build_engaging_post(
-                f"श्रेणी '{category}' अन्तर्गत शिक्षक, विद्यार्थी वा अभिभावकलाई तुरुन्त काम लाग्ने ९०–१३० शब्दको पोस्ट लेख।",
-                post_format="Knowledge Post",
-                source=source,
-            )
-
-    image_url = (
-        find_image(post_data.get("image_keyword", "bright classroom students learning"))
-        if post_data.get("needs_image")
-        else None
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    generated = generate_nepali_post(
+        client=client,
+        category_label=category_label,
+        category_key=category_key,
+        recent_headlines=recent_headlines,
+        news_item=news_item,
     )
-    post_id = publish_post(post_data["caption"], image_url)
 
-    if post_data.get("quiz_answer"):
-        post_comment(post_id, f"सही उत्तर: {post_data['quiz_answer']}")
+    headline = str(generated.get("headline", category_label)).strip()
+    caption = str(generated["caption"]).strip()
+    first_comment = str(generated.get("first_comment", "")).strip()
+    source_url = news_item["link"] if news_item else ""
+    dedup_hash = normalize_hash(f"{headline} {caption[:120]}")
 
-    save_draft_if_present(post_data, today_str)
-
-    if source and source.get("link"):
-        state["posted_links"] = (state.get("posted_links", []) + [source["link"]])[-200:]
-
-    if is_watch:
-        state["watch_count"] = state.get("watch_count", 0) + 1
-    else:
-        state["regular_count"] = state.get("regular_count", 0) + 1
-
-    state["last_posted_at"] = time.time()
-    save_json(STATE_FILE, state)
-    print(
-        f"प्रकाशित ({SLOT}): {post_id} | नियमित: {state['regular_count']}/{MAX_REGULAR_POSTS}, "
-        f"ताजा: {state['watch_count']}/{MAX_WATCH_POSTS}"
-    )
+    try:
+        fb_post_id = publish_to_facebook_page(caption, first_comment)
+        conn.execute(
+            """
+            INSERT INTO posts (
+                schedule_date, slot_time, category, headline, caption,
+                source_url, dedup_hash, fb_post_id, status, attempts,
+                last_error, created_at, published_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', 1, '', ?, ?)
+            ON CONFLICT(schedule_date, slot_time) DO UPDATE SET
+                fb_post_id = excluded.fb_post_id,
+                status = 'published',
+                attempts = posts.attempts + 1,
+                last_error = '',
+                published_at = excluded.published_at
+            """,
+            (
+                today_str,
+                slot_time,
+                category_label,
+                headline,
+                caption,
+                source_url,
+                dedup_hash,
+                fb_post_id,
+                int(time.time()),
+                int(time.time()),
+            ),
+        )
+        conn.commit()
+        sync_state_summary(conn, today_str)
+        print(f"PUBLISHED {today_str} {slot_time} -> {fb_post_id}")
+    except Exception as exc:
+        log_error(conn, f"publish_{slot_time}", str(exc))
+        raise
 
 
 if __name__ == "__main__":
